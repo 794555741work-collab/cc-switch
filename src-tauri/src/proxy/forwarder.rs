@@ -2325,6 +2325,17 @@ impl RequestForwarder {
                         provider.id
                     );
                 }
+
+                let converted = super::providers::transform_codex_responses_custom_tools::convert_custom_tool_history(
+                    &mut request_body,
+                );
+                if converted > 0 {
+                    privacy_dirty = true;
+                    log::debug!(
+                        "[Codex] Converted {converted} historical custom tool item(s) to standard function calls for DeepSeek (provider={})",
+                        provider.id
+                    );
+                }
             }
 
             // Kimi 会在工具调用后再吐一条空助手消息，下一轮又拒收这段历史；DeepSeek 同样

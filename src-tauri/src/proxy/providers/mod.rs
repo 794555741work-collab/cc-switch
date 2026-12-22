@@ -47,6 +47,7 @@ pub mod transform_codex_chat;
 pub mod transform_codex_chat_gemini_schema;
 pub mod transform_codex_chat_moonshot_schema;
 pub mod transform_codex_gemini;
+pub mod transform_codex_responses_custom_tools;
 pub mod transform_codex_responses_kimi_history;
 pub mod transform_codex_responses_namespace;
 pub mod transform_codex_responses_reorder;

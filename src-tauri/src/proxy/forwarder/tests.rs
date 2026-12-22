@@ -4075,6 +4075,65 @@ mod codex_stack {
         );
     }
 
+    /// A thread migrated from CC Switch's Chat bridge can contain historical
+    /// freeform tool calls. Codex represents `apply_patch` as
+    /// `custom_tool_call`, but strict native-Responses relays only accept the
+    /// standard function-call pair.
+    #[tokio::test]
+    async fn deepseek_native_responses_converts_historical_custom_tools() {
+        let upstream = upstream().await;
+        let mut deepseek = provider(&upstream, "openai_responses");
+        deepseek.name = "deepSeek".to_string();
+        let config = deepseek.settings_config["config"]
+            .as_str()
+            .unwrap()
+            .replace("row-model", "deepseek-flash");
+        deepseek.settings_config["config"] = json!(config);
+        deepseek.settings_config["modelCatalog"] = json!({"models": [{"model": "deepseek-flash"}]});
+
+        let patch = "*** Begin Patch\n*** Update File: README.md\n@@\n-old\n+new\n*** End Patch";
+        let mut request = body("deepseek-flash", json!([]));
+        request["input"] = json!([
+            {
+                "type": "custom_tool_call",
+                "id": "ctc_patch",
+                "status": "completed",
+                "call_id": "call_patch",
+                "name": "apply_patch",
+                "input": patch
+            },
+            {
+                "type": "custom_tool_call_output",
+                "id": "ctco_patch",
+                "call_id": "call_patch",
+                "output": "Success. Updated README.md"
+            }
+        ]);
+
+        let seen = send(
+            &forwarder(false),
+            &upstream,
+            deepseek,
+            "/responses",
+            request,
+        )
+        .await;
+        let converted_call = &seen.body["input"][0];
+        assert_eq!(converted_call["type"], "function_call");
+        assert_eq!(converted_call["call_id"], "call_patch");
+        assert_eq!(converted_call["name"], "apply_patch");
+        assert!(converted_call.get("input").is_none());
+        assert_eq!(
+            serde_json::from_str::<Value>(converted_call["arguments"].as_str().unwrap()).unwrap(),
+            json!({"input": patch})
+        );
+
+        let converted_output = &seen.body["input"][1];
+        assert_eq!(converted_output["type"], "function_call_output");
+        assert_eq!(converted_output["call_id"], "call_patch");
+        assert_eq!(converted_output["output"], "Success. Updated README.md");
+    }
+
     /// 官方 ChatGPT 后端认这些字段；转 Chat / Anthropic 的路径本来就不带它们。都跳过。
     /// 官方那条路实测只能打到 chatgpt.com，这里直接验门控。
     #[test]
