@@ -1886,6 +1886,36 @@ impl RequestForwarder {
         };
         *codex_upstream_format_out = codex_upstream_format;
 
+        // Native third-party Responses providers may not implement every
+        // Codex background model. In particular, Codex Desktop requests
+        // `gpt-6-luna` for automatic thread titles, while a DeepSeek-only
+        // provider lists just `deepseek-flash` (and returns 503 for the
+        // former). Mirror the Chat/Anthropic path: keep any model present in
+        // the provider catalog, otherwise fall back to that card's model.
+        if codex_upstream_format == Some(CodexUpstreamFormat::NativeResponses)
+            && matches!(app_type, AppType::Codex)
+            && !codex_official_auth_passthrough
+            && !is_copilot
+            && !self.keeps_resolved_model()
+        {
+            let before = mapped_body
+                .get("model")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            if let Some(model) =
+                super::providers::apply_codex_upstream_model(provider, &mut mapped_body)
+            {
+                if before.as_deref() != Some(model.as_str()) {
+                    log::debug!(
+                        "[Codex] Rewrote unavailable native Responses model {} -> {} (provider={})",
+                        before.as_deref().unwrap_or("<missing>"),
+                        model,
+                        provider.id
+                    );
+                }
+            }
+        }
+
         // GitHub Copilot 动态 endpoint 路由
         // 从 CopilotAuthManager 获取缓存的 API endpoint（支持企业版等非默认 endpoint）
         if is_copilot && !is_full_url && auto_route.is_none() {
@@ -2263,6 +2293,38 @@ impl RequestForwarder {
                     "[Codex] Rewrote compaction items for a native Responses upstream (provider={})",
                     provider.id
                 );
+            }
+
+            // Codex deliberately omits `reasoning.content[].reasoning_text`
+            // when it replays a reasoning item, while DeepSeek thinking mode
+            // requires that plaintext to be sent back. Restore it from the
+            // last upstream response (or from the plaintext summary left by
+            // the Chat → Responses bridge); old histories without either use
+            // the same harmless placeholder as the Chat bridge.
+            let request_model = request_body
+                .get("model")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            if super::providers::codex_provider_is_deepseek(provider, request_model.as_deref()) {
+                let restored = self
+                    .codex_chat_history
+                    .enrich_native_reasoning_request(
+                        &mut request_body,
+                        &super::providers::codex_chat_history::native_reasoning_scope(
+                            &provider.id,
+                            self.session_client_provided
+                                .then_some(self.session_id.as_str()),
+                        ),
+                        true,
+                    )
+                    .await;
+                if restored > 0 {
+                    privacy_dirty = true;
+                    log::debug!(
+                        "[Codex] Restored plaintext reasoning on {restored} native Responses item(s) for DeepSeek (provider={})",
+                        provider.id
+                    );
+                }
             }
 
             // Kimi 会在工具调用后再吐一条空助手消息，下一轮又拒收这段历史；DeepSeek 同样

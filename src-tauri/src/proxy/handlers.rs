@@ -1474,14 +1474,31 @@ fn rewritten_sse_response_builder(
 fn codex_native_responses_stream(
     response: super::hyper_client::ProxyResponse,
     ctx: &RequestContext,
+    state: &ProxyState,
 ) -> std::pin::Pin<Box<dyn futures::Stream<Item = Result<Bytes, std::io::Error>> + Send>> {
+    let capture_reasoning = response.status().is_success()
+        && get_content_encoding(response.headers()).is_none()
+        && super::response_processor::should_capture_native_deepseek_reasoning(ctx);
     let stream = response.bytes_stream();
-    if matches!(ctx.app_type, AppType::Codex)
+    let stream: std::pin::Pin<
+        Box<dyn futures::Stream<Item = Result<Bytes, std::io::Error>> + Send>,
+    > = if matches!(ctx.app_type, AppType::Codex)
         && ProviderKind::declared(&ctx.provider) == Some(ProviderKind::GitHubCopilot)
     {
         Box::pin(super::providers::copilot_responses::create_stable_item_id_stream(stream))
     } else {
         Box::pin(stream)
+    };
+    if capture_reasoning {
+        Box::pin(record_responses_sse_stream(
+            stream,
+            state.codex_chat_history.clone(),
+            Some(super::response_processor::native_deepseek_reasoning_scope(
+                ctx,
+            )),
+        ))
+    } else {
+        stream
     }
 }
 
@@ -1509,7 +1526,7 @@ async fn handle_codex_native_compaction_response(
     let builder = rewritten_sse_response_builder(status, response.headers());
 
     let compaction_stream = super::providers::codex_compaction::create_native_compaction_sse_stream(
-        codex_native_responses_stream(response, ctx),
+        codex_native_responses_stream(response, ctx, state),
     );
     let usage_collector = create_usage_collector(ctx, state, status.as_u16(), &CODEX_PARSER_CONFIG);
     let logged_stream = create_logged_passthrough_stream_with_terminal_hook(
@@ -1695,7 +1712,7 @@ async fn handle_codex_late_arguments_repair(
     let builder = rewritten_sse_response_builder(status, response.headers());
     let repair_stream =
         super::providers::responses_late_arguments::create_late_arguments_repair_stream(
-            codex_native_responses_stream(response, ctx),
+            codex_native_responses_stream(response, ctx, state),
         );
     let usage_collector = create_usage_collector(ctx, state, status.as_u16(), &CODEX_PARSER_CONFIG);
     let logged_stream = create_logged_passthrough_stream_with_terminal_hook(
@@ -1770,7 +1787,7 @@ async fn handle_codex_xai_native_responses_rewrite(
         // Copilot: stabilize item IDs, then repair late tool arguments, then restore
         // Grok names. Non-xAI third-party Grok Build cards entering this path for
         // annotations normalization must also preserve late-arguments repair.
-        let stream = codex_native_responses_stream(response, ctx);
+        let stream = codex_native_responses_stream(response, ctx, state);
         let needs_late_arguments_repair = (matches!(ctx.app_type, AppType::Codex)
             && ctx.provider.is_github_copilot())
             || (!xai_sanitize
@@ -5782,6 +5799,33 @@ mod copilot_native_responses_tests {
         (state, ctx)
     }
 
+    async fn deepseek_context() -> (ProxyState, RequestContext) {
+        let state = ProxyState::for_test(Arc::new(Database::memory().unwrap()));
+        let provider = Provider::with_id(
+            "aimp-deepseek".to_string(),
+            "deepSeek".to_string(),
+            json!({"config": "wire_api = \"responses\"\nmodel = \"deepseek-flash\""}),
+            None,
+        );
+        let mut ctx = RequestContext::new(
+            &state,
+            &json!({ "model": "gpt-6-luna", "stream": true }),
+            &axum::http::HeaderMap::new(),
+            AppType::Codex,
+            "Codex",
+            "codex",
+            Some(StackTarget {
+                provider,
+                upstream_model: "deepseek-flash".to_string(),
+                original_model: "gpt-6-luna".to_string(),
+            }),
+        )
+        .await
+        .unwrap();
+        ctx.outbound_model = Some("deepseek-flash".to_string());
+        (state, ctx)
+    }
+
     fn changing_message_ids() -> String {
         [
             json!({ "type": "response.created", "response": { "id": "resp_1" } }),
@@ -5888,6 +5932,66 @@ mod copilot_native_responses_tests {
         let (body, _) = body_and_events(response).await;
 
         assert_eq!(body.as_ref(), input.as_bytes());
+    }
+
+    #[tokio::test]
+    async fn deepseek_native_stream_caches_reasoning_through_late_arguments_path() {
+        let (state, ctx) = deepseek_context().await;
+        let reasoning = json!({
+            "type": "reasoning",
+            "id": "rs_stream",
+            "summary": [],
+            "content": [{"type": "reasoning_text", "text": "Streamed DeepSeek reasoning."}],
+            "encrypted_content": "stream-cache-id"
+        });
+        let done = json!({
+            "type": "response.output_item.done",
+            "output_index": 0,
+            "item": reasoning.clone()
+        });
+        let completed = json!({
+            "type": "response.completed",
+            "response": {
+                "id": "resp_stream",
+                "status": "completed",
+                "output": [reasoning]
+            }
+        });
+        let input = format!(
+            "event: response.output_item.done\ndata: {done}\n\n\
+             event: response.completed\ndata: {completed}\n\n"
+        );
+
+        let response =
+            handle_codex_late_arguments_repair(upstream(&input), &ctx, &state, true, None)
+                .await
+                .unwrap();
+        let (body, _) = body_and_events(response).await;
+        assert_eq!(body.as_ref(), input.as_bytes());
+
+        let scope = super::super::providers::codex_chat_history::native_reasoning_scope(
+            &ctx.provider.id,
+            ctx.session_client_provided
+                .then_some(ctx.session_id.as_str()),
+        );
+        let mut replay = json!({
+            "input": [{
+                "type": "reasoning",
+                "summary": [],
+                "encrypted_content": "stream-cache-id"
+            }]
+        });
+        assert_eq!(
+            state
+                .codex_chat_history
+                .enrich_native_reasoning_request(&mut replay, &scope, false)
+                .await,
+            1
+        );
+        assert_eq!(
+            replay["input"][0]["content"],
+            json!([{"type": "reasoning_text", "text": "Streamed DeepSeek reasoning."}])
+        );
     }
 
     #[tokio::test]

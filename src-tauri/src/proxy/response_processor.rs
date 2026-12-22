@@ -8,6 +8,7 @@ use super::{
     handler_config::{StreamUsageEventFilter, UsageParserConfig},
     handler_context::{RequestContext, StreamingTimeoutConfig},
     hyper_client::{ProxyResponse, MAX_RESPONSE_BODY_BYTES},
+    providers::codex_chat_history::record_responses_sse_stream,
     server::ProxyState,
     sse::{strip_sse_field, SseBuffer},
     usage::parser::TokenUsage,
@@ -17,7 +18,7 @@ use crate::database::PRICING_SOURCE_REQUEST;
 use axum::http::{header::HeaderMap, HeaderName};
 use axum::response::{IntoResponse, Response};
 use bytes::Bytes;
-use futures::stream::{Stream, StreamExt};
+use futures::stream::{BoxStream, Stream, StreamExt};
 use serde_json::Value;
 use std::{
     collections::VecDeque,
@@ -208,8 +209,21 @@ pub async fn handle_streaming(
         builder = builder.header(key, value);
     }
 
-    // 创建字节流
-    let stream = response.bytes_stream();
+    // 创建字节流。Native DeepSeek Responses 会返回明文 reasoning，而 Codex
+    // 回放时会省略 ReasoningText content；在透传时顺手缓存，下一轮请求由
+    // forwarder 回填。压缩 SSE 无法逐事件读取，保持原样透传。
+    let stream: BoxStream<'static, Result<Bytes, std::io::Error>> = if status.is_success()
+        && stream_content_encoding.is_none()
+        && should_capture_native_deepseek_reasoning(ctx)
+    {
+        Box::pin(record_responses_sse_stream(
+            response.bytes_stream(),
+            state.codex_chat_history.clone(),
+            Some(native_deepseek_reasoning_scope(ctx)),
+        ))
+    } else {
+        Box::pin(response.bytes_stream())
+    };
 
     // 创建使用量收集器；关闭 usage logging 时不要在流式热路径上解析每个 SSE event。
     let usage_collector = create_usage_collector(ctx, state, status.as_u16(), parser_config);
@@ -272,6 +286,18 @@ pub async fn handle_non_streaming(
         ctx.tag,
         body_bytes.len()
     );
+
+    if status.is_success() && should_capture_native_deepseek_reasoning(ctx) {
+        if let Ok(json_value) = serde_json::from_slice::<Value>(&body_bytes) {
+            state
+                .codex_chat_history
+                .record_native_reasoning_response(
+                    &json_value,
+                    &native_deepseek_reasoning_scope(ctx),
+                )
+                .await;
+        }
+    }
 
     // 解析并记录使用量。关闭 usage logging 时直接跳过，避免非流式响应整包 JSON parse。
     if usage_logging_enabled(state) {
@@ -394,6 +420,23 @@ pub async fn handle_non_streaming(
         log::error!("[{}] 构建响应失败: {e}", ctx.tag);
         ProxyError::Internal(format!("Failed to build response: {e}"))
     })
+}
+
+pub(super) fn should_capture_native_deepseek_reasoning(ctx: &RequestContext) -> bool {
+    matches!(ctx.app_type, crate::app_config::AppType::Codex)
+        && !super::providers::is_codex_official_provider(&ctx.provider)
+        && super::providers::codex_provider_is_deepseek(
+            &ctx.provider,
+            ctx.outbound_model.as_deref(),
+        )
+}
+
+pub(super) fn native_deepseek_reasoning_scope(ctx: &RequestContext) -> String {
+    super::providers::codex_chat_history::native_reasoning_scope(
+        &ctx.provider.id,
+        ctx.session_client_provided
+            .then_some(ctx.session_id.as_str()),
+    )
 }
 
 /// 通用响应处理入口

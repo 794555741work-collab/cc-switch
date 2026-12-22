@@ -2,12 +2,13 @@ use super::codex_chat_common::{is_empty_value, response_item_call_id};
 use crate::proxy::sse::{strip_sse_field, SseBuffer, MAX_SSE_EVENT_BYTES};
 use bytes::Bytes;
 use futures::{Stream, StreamExt};
-use serde_json::Value;
+use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use tokio::sync::RwLock;
 
 const MAX_CACHED_RESPONSES: usize = 512;
+const MAX_CACHED_NATIVE_REASONING: usize = 2048;
 
 #[derive(Debug, Clone, Default)]
 struct CachedResponse {
@@ -25,6 +26,8 @@ struct CodexChatHistoryInner {
     responses: HashMap<String, CachedResponse>,
     response_order: VecDeque<String>,
     call_index: HashMap<ScopedCallId, VecDeque<String>>,
+    native_reasoning_content: HashMap<(String, String), Vec<Value>>,
+    native_reasoning_order: VecDeque<(String, String)>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -57,6 +60,10 @@ pub struct CodexChatHistoryStore {
     inner: RwLock<CodexChatHistoryInner>,
 }
 
+pub fn native_reasoning_scope(provider_id: &str, session_scope: Option<&str>) -> String {
+    format!("{provider_id}\u{0}{}", session_scope.unwrap_or_default())
+}
+
 impl CodexChatHistoryStore {
     pub async fn record_response(&self, response: &Value, scope: Option<&str>) -> usize {
         let Some(response_id) = response
@@ -84,6 +91,101 @@ impl CodexChatHistoryStore {
 
         let mut inner = self.inner.write().await;
         inner.insert_calls(scope.unwrap_or_default(), response_id, calls)
+    }
+
+    /// Cache plaintext DeepSeek reasoning returned by a native Responses
+    /// upstream. Codex retains the reasoning item's envelope on replay, but
+    /// intentionally omits `content: [{ "type": "reasoning_text" }]`.
+    pub async fn record_native_reasoning_item(&self, item: &Value, scope: &str) -> bool {
+        let Some(content) = native_reasoning_content(item) else {
+            return false;
+        };
+        let keys = native_reasoning_cache_keys(item);
+        if keys.is_empty() {
+            return false;
+        }
+
+        let mut inner = self.inner.write().await;
+        for key in keys {
+            inner.insert_native_reasoning(scope, key, content.clone());
+        }
+        true
+    }
+
+    /// Record reasoning items from a non-streaming native Responses body.
+    pub async fn record_native_reasoning_response(&self, response: &Value, scope: &str) -> usize {
+        let Some(output) = response.get("output").and_then(Value::as_array) else {
+            return 0;
+        };
+        let mut recorded = 0;
+        for item in output {
+            if self.record_native_reasoning_item(item, scope).await {
+                recorded += 1;
+            }
+        }
+        recorded
+    }
+
+    /// Restore plaintext reasoning into a native DeepSeek Responses request.
+    ///
+    /// Restore order:
+    /// 1. Exact content captured from the upstream response, addressed by
+    ///    `encrypted_content` or item id.
+    /// 2. Plaintext already present in `summary` (histories produced by the
+    ///    Chat -> Responses conversion store their reasoning there).
+    /// 3. A minimal non-empty placeholder when an old history has neither
+    ///    plaintext nor a matching cache entry. DeepSeek only requires the
+    ///    reasoning text to be replayed; it does not compare it byte-for-byte.
+    pub async fn enrich_native_reasoning_request(
+        &self,
+        body: &mut Value,
+        scope: &str,
+        allow_placeholder: bool,
+    ) -> usize {
+        let Some(input) = body.get_mut("input").and_then(Value::as_array_mut) else {
+            return 0;
+        };
+        let inner = self.inner.read().await;
+        let mut changed = 0;
+
+        for item in input {
+            if item.get("type").and_then(Value::as_str) != Some("reasoning")
+                || native_reasoning_content(item).is_some()
+            {
+                continue;
+            }
+
+            let mut restored = None;
+            for key in native_reasoning_cache_keys(item) {
+                if let Some(content) = inner
+                    .native_reasoning_content
+                    .get(&(scope.to_string(), key))
+                {
+                    restored = Some(content.clone());
+                    break;
+                }
+            }
+            if restored.is_none() {
+                if let Some(text) = native_reasoning_summary_text(item) {
+                    restored = Some(vec![json!({
+                        "type": "reasoning_text",
+                        "text": text
+                    })]);
+                }
+            }
+            if restored.is_none() && allow_placeholder {
+                restored = Some(vec![json!({
+                    "type": "reasoning_text",
+                    "text": "tool call"
+                })]);
+            }
+
+            if let (Some(content), Some(object)) = (restored, item.as_object_mut()) {
+                object.insert("content".to_string(), Value::Array(content));
+                changed += 1;
+            }
+        }
+        changed
     }
 
     async fn record_call_item(
@@ -234,6 +336,20 @@ impl CodexChatHistoryStore {
 }
 
 impl CodexChatHistoryInner {
+    fn insert_native_reasoning(&mut self, scope: &str, key: String, content: Vec<Value>) {
+        let cache_key = (scope.to_string(), key);
+        if !self.native_reasoning_content.contains_key(&cache_key) {
+            self.native_reasoning_order.push_back(cache_key.clone());
+        }
+        self.native_reasoning_content.insert(cache_key, content);
+        while self.native_reasoning_order.len() > MAX_CACHED_NATIVE_REASONING {
+            let Some(oldest) = self.native_reasoning_order.pop_front() else {
+                break;
+            };
+            self.native_reasoning_content.remove(&oldest);
+        }
+    }
+
     /// Cached response `response_id` as seen from `scope`.
     fn response(&self, response_id: &str, scope: &str) -> Option<&CachedResponse> {
         self.responses
@@ -505,11 +621,17 @@ async fn inspect_sse_block(
                 history
                     .record_call_item(current_response_id.as_deref(), item, scope)
                     .await;
+                history
+                    .record_native_reasoning_item(item, scope.unwrap_or_default())
+                    .await;
             }
         }
         Some("response.completed") => {
             if let Some(response) = value.get("response") {
                 history.record_response(response, scope).await;
+                history
+                    .record_native_reasoning_response(response, scope.unwrap_or_default())
+                    .await;
             }
         }
         _ => {}
@@ -518,6 +640,66 @@ async fn inspect_sse_block(
 
 fn scoped_response_key(response_id: &str, scope: &str) -> String {
     format!("{response_id}\u{0}{scope}")
+}
+
+fn native_reasoning_content(item: &Value) -> Option<Vec<Value>> {
+    if item.get("type").and_then(Value::as_str) != Some("reasoning") {
+        return None;
+    }
+    let content = item
+        .get("content")
+        .and_then(Value::as_array)?
+        .iter()
+        .filter(|part| {
+            matches!(
+                part.get("type").and_then(Value::as_str),
+                Some("reasoning_text" | "text")
+            ) && part
+                .get("text")
+                .and_then(Value::as_str)
+                .is_some_and(|text| !text.is_empty())
+        })
+        .cloned()
+        .collect::<Vec<_>>();
+    (!content.is_empty()).then_some(content)
+}
+
+fn native_reasoning_cache_keys(item: &Value) -> Vec<String> {
+    let mut keys = Vec::new();
+    if let Some(encrypted) = item
+        .get("encrypted_content")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+    {
+        keys.push(format!("encrypted:{encrypted}"));
+    }
+    if let Some(id) = item
+        .get("id")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+    {
+        keys.push(format!("id:{id}"));
+    }
+    keys
+}
+
+fn native_reasoning_summary_text(item: &Value) -> Option<String> {
+    let text = item
+        .get("summary")
+        .and_then(Value::as_array)?
+        .iter()
+        .filter_map(|part| {
+            matches!(
+                part.get("type").and_then(Value::as_str),
+                Some("summary_text" | "reasoning_text" | "text")
+            )
+            .then(|| part.get("text").and_then(Value::as_str))
+            .flatten()
+            .filter(|text| !text.is_empty())
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    (!text.is_empty()).then_some(text)
 }
 
 fn cached_call_item(item: &Value) -> Option<(String, Value)> {
@@ -1253,6 +1435,149 @@ mod tests {
                 .enrich_request(&mut request, Some("session_a"))
                 .await,
             1
+        );
+    }
+
+    #[tokio::test]
+    async fn native_deepseek_reasoning_round_trips_by_encrypted_content() {
+        let history = CodexChatHistoryStore::default();
+        let scope = native_reasoning_scope("p-deepseek", Some("session_a"));
+        let plaintext = "Need to inspect the tool result.";
+        assert_eq!(
+            history
+                .record_native_reasoning_response(
+                    &json!({
+                        "id": "resp_native",
+                        "output": [{
+                            "type": "reasoning",
+                            "id": "rs_upstream",
+                            "summary": [],
+                            "content": [{"type": "reasoning_text", "text": plaintext}],
+                            "encrypted_content": "opaque-uuid"
+                        }]
+                    }),
+                    &scope
+                )
+                .await,
+            1
+        );
+
+        // Codex drops both the bare upstream id and reasoning.content before
+        // replaying, but retains encrypted_content.
+        let mut request = json!({
+            "input": [
+                {"type": "reasoning", "summary": [], "encrypted_content": "opaque-uuid"},
+                {"type": "function_call", "call_id": "call_1", "name": "exec_command", "arguments": "{}"},
+                {"type": "function_call_output", "call_id": "call_1", "output": "ok"}
+            ]
+        });
+        assert_eq!(
+            history
+                .enrich_native_reasoning_request(&mut request, &scope, true)
+                .await,
+            1
+        );
+        assert_eq!(
+            request["input"][0]["content"],
+            json!([{"type": "reasoning_text", "text": plaintext}])
+        );
+    }
+
+    #[tokio::test]
+    async fn native_deepseek_reasoning_cache_is_provider_scoped() {
+        let history = CodexChatHistoryStore::default();
+        let recorded_scope = native_reasoning_scope("p-a", Some("session_a"));
+        history
+            .record_native_reasoning_item(
+                &json!({
+                    "type": "reasoning",
+                    "content": [{"type": "reasoning_text", "text": "A reasoning"}],
+                    "encrypted_content": "shared-opaque-id"
+                }),
+                &recorded_scope,
+            )
+            .await;
+
+        let mut other_provider = json!({
+            "input": [{
+                "type": "reasoning",
+                "summary": [],
+                "encrypted_content": "shared-opaque-id"
+            }]
+        });
+        assert_eq!(
+            history
+                .enrich_native_reasoning_request(
+                    &mut other_provider,
+                    &native_reasoning_scope("p-b", Some("session_a")),
+                    false
+                )
+                .await,
+            0
+        );
+    }
+
+    #[tokio::test]
+    async fn native_deepseek_reasoning_falls_back_to_summary_then_placeholder() {
+        let history = CodexChatHistoryStore::default();
+        let scope = native_reasoning_scope("p-deepseek", Some("session_a"));
+        let mut request = json!({
+            "input": [
+                {
+                    "type": "reasoning",
+                    "summary": [{"type": "summary_text", "text": "Summary reasoning"}]
+                },
+                {"type": "reasoning", "summary": []}
+            ]
+        });
+
+        assert_eq!(
+            history
+                .enrich_native_reasoning_request(&mut request, &scope, true)
+                .await,
+            2
+        );
+        assert_eq!(
+            request["input"][0]["content"],
+            json!([{"type": "reasoning_text", "text": "Summary reasoning"}])
+        );
+        assert_eq!(
+            request["input"][1]["content"],
+            json!([{"type": "reasoning_text", "text": "tool call"}])
+        );
+    }
+
+    #[tokio::test]
+    async fn streamed_native_deepseek_reasoning_is_cached_for_replay() {
+        let history = Arc::new(CodexChatHistoryStore::default());
+        let scope = native_reasoning_scope("p-deepseek", Some("session_a"));
+        let stream = futures::stream::iter(vec![
+            Ok::<_, std::io::Error>(Bytes::from_static(
+                b"event: response.output_item.done\ndata: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"reasoning\",\"id\":\"rs_1\",\"summary\":[],\"content\":[{\"type\":\"reasoning_text\",\"text\":\"Streamed reasoning\"}],\"encrypted_content\":\"stream-id\"}}\n\n",
+            )),
+        ]);
+
+        let output = record_responses_sse_stream(stream, history.clone(), Some(scope.clone()))
+            .collect::<Vec<_>>()
+            .await;
+        assert_eq!(output.len(), 1);
+
+        let mut request = json!({
+            "input": [{
+                "type": "reasoning",
+                "summary": [],
+                "encrypted_content": "stream-id"
+            }]
+        });
+        assert_eq!(
+            history
+                .enrich_native_reasoning_request(&mut request, &scope, true)
+                .await,
+            1
+        );
+        assert_eq!(
+            request["input"][0]["content"],
+            json!([{"type": "reasoning_text", "text": "Streamed reasoning"}])
         );
     }
 }

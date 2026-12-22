@@ -4027,6 +4027,54 @@ mod codex_stack {
         );
     }
 
+    /// DeepSeek native Responses needs two Codex-specific repairs:
+    /// - background title requests for `gpt-6-luna` fall back to the model on
+    ///   the DeepSeek provider card;
+    /// - Codex drops reasoning `content[].reasoning_text` on replay, so the
+    ///   proxy restores the plaintext captured from the previous response.
+    #[tokio::test]
+    async fn deepseek_native_responses_restores_reasoning_and_background_model() {
+        let upstream = upstream().await;
+        let mut deepseek = provider(&upstream, "openai_responses");
+        deepseek.name = "deepSeek".to_string();
+        let config = deepseek.settings_config["config"]
+            .as_str()
+            .unwrap()
+            .replace("row-model", "deepseek-flash");
+        deepseek.settings_config["config"] = json!(config);
+        deepseek.settings_config["modelCatalog"] = json!({"models": [{"model": "deepseek-flash"}]});
+
+        let forwarder = forwarder(false);
+        let scope =
+            crate::proxy::providers::codex_chat_history::native_reasoning_scope(&deepseek.id, None);
+        forwarder
+            .codex_chat_history
+            .record_native_reasoning_item(
+                &json!({
+                    "type": "reasoning",
+                    "summary": [],
+                    "content": [{"type": "reasoning_text", "text": "Need the native tool result."}],
+                    "encrypted_content": "deepseek-replay-id"
+                }),
+                &scope,
+            )
+            .await;
+
+        let mut request = body("gpt-6-luna", json!([]));
+        request["input"] = json!([
+            {"type": "reasoning", "summary": [], "encrypted_content": "deepseek-replay-id"},
+            {"type": "function_call", "call_id": "call_1", "name": "exec_command", "arguments": "{}"},
+            {"type": "function_call_output", "call_id": "call_1", "output": "ok"}
+        ]);
+
+        let seen = send(&forwarder, &upstream, deepseek, "/responses", request).await;
+        assert_eq!(seen.body["model"], "deepseek-flash");
+        assert_eq!(
+            seen.body["input"][0]["content"],
+            json!([{"type": "reasoning_text", "text": "Need the native tool result."}])
+        );
+    }
+
     /// 官方 ChatGPT 后端认这些字段；转 Chat / Anthropic 的路径本来就不带它们。都跳过。
     /// 官方那条路实测只能打到 chatgpt.com，这里直接验门控。
     #[test]

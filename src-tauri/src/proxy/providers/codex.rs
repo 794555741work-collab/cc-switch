@@ -575,6 +575,32 @@ pub fn codex_provider_upstream_model(provider: &Provider) -> Option<String> {
         })
 }
 
+/// Whether a Codex provider is backed by DeepSeek.
+///
+/// DeepSeek's Responses API requires plaintext reasoning to be replayed on
+/// later tool turns. Codex keeps the reasoning item but intentionally omits
+/// its `content: [{ type: "reasoning_text" }]` on replay, so the local proxy
+/// has to restore it. Third-party relays often do not carry "deepseek" in
+/// their URL, so also inspect the configured/listed models and provider name.
+pub fn codex_provider_is_deepseek(provider: &Provider, request_model: Option<&str>) -> bool {
+    let is_deepseek_model = |model: &str| {
+        let name = model
+            .trim()
+            .rsplit('/')
+            .next()
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        name == "deepseek" || name.starts_with("deepseek-")
+    };
+    let provider_text = format!("{} {}", provider.id, provider.name).to_ascii_lowercase();
+    provider_text.contains("deepseek")
+        || request_model.is_some_and(is_deepseek_model)
+        || codex_provider_upstream_model(provider).is_some_and(|model| is_deepseek_model(&model))
+        || codex_provider_catalog_model_ids(provider)
+            .iter()
+            .any(|model| is_deepseek_model(model))
+}
+
 fn codex_provider_catalog_model_ids(provider: &Provider) -> HashSet<String> {
     provider
         .settings_config
