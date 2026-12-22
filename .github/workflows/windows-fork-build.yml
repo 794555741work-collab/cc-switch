@@ -1,0 +1,86 @@
+name: Build Windows fork package
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    name: Build unsigned Windows package
+    runs-on: windows-2022
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v6
+        with:
+          node-version: '20'
+
+      - name: Read pinned Rust toolchain
+        id: rust-toolchain
+        shell: bash
+        run: |
+          channel=$(sed -nE 's/^channel *= *"([^"]+)".*/\1/p' rust-toolchain.toml)
+          test -n "$channel"
+          echo "channel=$channel" >> "$GITHUB_OUTPUT"
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: ${{ steps.rust-toolchain.outputs.channel }}
+
+      - name: Setup pnpm
+        env:
+          COREPACK_ENABLE_DOWNLOAD_PROMPT: "0"
+        run: |
+          corepack enable
+          corepack install
+          pnpm --version
+
+      - name: Install frontend deps
+        run: pnpm install --frozen-lockfile
+
+      - name: Build Windows MSI
+        shell: pwsh
+        run: pnpm tauri build --config .github/tauri-fork-build.conf.json --bundles msi
+
+      - name: Prepare artifacts
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force -Path release-assets | Out-Null
+
+          $version = (Get-Content src-tauri/tauri.conf.json | ConvertFrom-Json).version
+          $msi = Get-ChildItem -Path src-tauri/target/release/bundle/msi -Recurse -Include *.msi |
+            Select-Object -First 1
+          if ($null -eq $msi) {
+            throw 'Windows MSI installer not found'
+          }
+          Copy-Item $msi.FullName "release-assets/CC-Switch-$version-Fork-Windows.msi"
+
+          $exe = 'src-tauri/target/release/cc-switch.exe'
+          if (-not (Test-Path $exe)) {
+            throw 'Windows portable executable not found'
+          }
+          $portableDir = 'release-assets/CC-Switch-Portable'
+          New-Item -ItemType Directory -Force -Path $portableDir | Out-Null
+          Copy-Item $exe $portableDir
+          @(
+            '# CC Switch fork portable build',
+            'portable=true'
+          ) | Set-Content -Path (Join-Path $portableDir 'portable.ini') -Encoding UTF8
+          Compress-Archive -Path "$portableDir/*" `
+            -DestinationPath "release-assets/CC-Switch-$version-Fork-Windows-Portable.zip" -Force
+          Remove-Item -Recurse -Force $portableDir
+
+      - name: Upload Windows artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: cc-switch-windows-fork
+          path: release-assets/*
+          if-no-files-found: error
+          retention-days: 7
